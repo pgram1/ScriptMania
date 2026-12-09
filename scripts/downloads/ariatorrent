@@ -1,0 +1,18 @@
+aria2c \
+  --seed-time=0 \
+  --file-allocation=none \
+  --listen-port="$1" \
+  --dht-listen-port="$1" \
+  --enable-dht=true \
+  --enable-dht6=true \
+  --bt-enable-lpd=true \
+  --enable-peer-exchange=true \
+  --bt-max-peers=0 \
+  --max-overall-upload-limit=10M \
+  --bt-request-peer-speed-limit=100M \
+  --disk-cache=6000M \
+  --bt-tracker-timeout=5 \
+  --bt-tracker-connect-timeout=5 \
+  --bt-tracker-interval=5 \
+  --bt-tracker="udp://tracker.opentrackr.org:1337/announce,udp://open.stealth.si:80/announce,udp://tracker.torrent.eu.org:451/announce" \
+  "$2"
