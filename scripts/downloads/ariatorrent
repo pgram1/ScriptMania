@@ -15,4 +15,5 @@ aria2c \
   --bt-tracker-connect-timeout=5 \
   --bt-tracker-interval=5 \
   --bt-tracker="udp://tracker.opentrackr.org:1337/announce,udp://open.stealth.si:80/announce,udp://tracker.torrent.eu.org:451/announce" \
+  --bt-save-metadata=true \
   "$2"
