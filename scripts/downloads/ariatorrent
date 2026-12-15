@@ -1,18 +1,167 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+SEED_TIME="0"
+FILE_ALLOCATION="none"
+ENABLE_DHT="true"
+ENABLE_DHT6="true"
+BT_ENABLE_LPD="true"
+ENABLE_PEER_EXCHANGE="true"
+BT_MAX_PEERS="0"
+MAX_OVERALL_UPLOAD_LIMIT="10M"
+BT_REQUEST_PEER_SPEED_LIMIT="100M"
+DISK_CACHE="6000M"
+BT_TRACKER_TIMEOUT="5"
+BT_TRACKER_CONNECT_TIMEOUT="5"
+BT_TRACKER_INTERVAL="5"
+TRACKERS="udp://tracker.opentrackr.org:1337/announce,udp://open.stealth.si:80/announce,udp://tracker.torrent.eu.org:451/announce"
+
+DOWNLOAD_DIR="${ARIATORRENT_DOWNLOAD_DIR:-$PWD}"
+WORK_ROOT="${ARIATORRENT_WORK_DIR:-$PWD/.ariatorrent}"
+
+usage() {
+    printf 'Usage: %s "magnet:?xt=..."\n' "${0##*/}" >&2
+}
+
+fatal() {
+    printf 'Error: %s\n' "$*" >&2
+    exit 1
+}
+
+if [[ $# -ne 1 ]]; then
+    usage
+    exit 2
+fi
+
+MAGNET_URI=$1
+case "$MAGNET_URI" in
+    magnet:?*|MAGNET:?*) ;;
+    *) fatal 'argument must be a magnet link (starting with magnet:?)' ;;
+esac
+
+command -v aria2c >/dev/null 2>&1 || fatal 'aria2c was not found.'
+
+while true; do
+    read -r -p 'Enter port (1-65535): ' PORT || fatal 'no port was entered.'
+    PORT="${PORT//[[:space:]]/}"
+
+    if [[ "$PORT" =~ ^[0-9]{1,5}$ ]]; then
+        PORT_NUMBER=$((10#$PORT))
+        if (( PORT_NUMBER >= 1 && PORT_NUMBER <= 65535 )); then
+            PORT=$PORT_NUMBER
+            break
+        fi
+    fi
+
+    printf 'Enter a whole-number port between 1 and 65535.\n' >&2
+done
+
+if command -v sha256sum >/dev/null 2>&1; then
+    TASK_ID=$(printf '%s' "$MAGNET_URI" | sha256sum)
+elif command -v shasum >/dev/null 2>&1; then
+    TASK_ID=$(printf '%s' "$MAGNET_URI" | shasum -a 256)
+else
+    fatal 'sha256sum or shasum is required.'
+fi
+TASK_ID=${TASK_ID%% *}
+
+mkdir -p "$DOWNLOAD_DIR" "$WORK_ROOT" || fatal 'could not create the configured directories.'
+TASK_DIR="${WORK_ROOT%/}/${TASK_ID}"
+mkdir -p "$TASK_DIR" || fatal 'could not create the task directory.'
+
+TORRENT_FILE=""
+FILE_LIST="${TASK_DIR}/torrent_files.txt"
+MODE_FILE="${TASK_DIR}/download.mode"
+SELECTION_FILE="${TASK_DIR}/selected.files"
+
+COMMON_OPTIONS=(
+    "--seed-time=${SEED_TIME}"
+    "--file-allocation=${FILE_ALLOCATION}"
+    "--listen-port=${PORT}"
+    "--dht-listen-port=${PORT}"
+    "--enable-dht=${ENABLE_DHT}"
+    "--enable-dht6=${ENABLE_DHT6}"
+    "--bt-enable-lpd=${BT_ENABLE_LPD}"
+    "--enable-peer-exchange=${ENABLE_PEER_EXCHANGE}"
+    "--bt-max-peers=${BT_MAX_PEERS}"
+    "--max-overall-upload-limit=${MAX_OVERALL_UPLOAD_LIMIT}"
+    "--bt-request-peer-speed-limit=${BT_REQUEST_PEER_SPEED_LIMIT}"
+    "--disk-cache=${DISK_CACHE}"
+    "--bt-tracker-timeout=${BT_TRACKER_TIMEOUT}"
+    "--bt-tracker-connect-timeout=${BT_TRACKER_CONNECT_TIMEOUT}"
+    "--bt-tracker-interval=${BT_TRACKER_INTERVAL}"
+    "--bt-tracker=${TRACKERS}"
+)
+
+shopt -s nullglob
+TORRENT_FILES=("$TASK_DIR"/*.torrent)
+if (( ${#TORRENT_FILES[@]} == 0 )); then
+    printf '\nFetching torrent metadata...\n'
+    aria2c \
+        "${COMMON_OPTIONS[@]}" \
+        "--dir=${TASK_DIR}" \
+        --bt-metadata-only=true \
+        --bt-save-metadata=true \
+        "$MAGNET_URI"
+
+    TORRENT_FILES=("$TASK_DIR"/*.torrent)
+fi
+
+(( ${#TORRENT_FILES[@]} > 0 )) || fatal "no .torrent file was created in: $TASK_DIR"
+TORRENT_FILE=${TORRENT_FILES[0]}
+
+aria2c -S "$TORRENT_FILE" > "$FILE_LIST"
+printf '\nTorrent file list: %s\n' "$FILE_LIST"
+
+SELECT_OPTIONS=()
+if [[ -f "$MODE_FILE" ]]; then
+    IFS= read -r DOWNLOAD_MODE < "$MODE_FILE" || true
+    case "$DOWNLOAD_MODE" in
+        full)
+            printf 'Using saved selection: full torrent.\n'
+            ;;
+        parts)
+            [[ -f "$SELECTION_FILE" ]] || fatal "missing selection file: $SELECTION_FILE"
+            IFS= read -r SELECTED_FILES < "$SELECTION_FILE" || true
+            [[ -n "$SELECTED_FILES" ]] || fatal "empty selection file: $SELECTION_FILE"
+            SELECT_OPTIONS=("--select-file=${SELECTED_FILES}")
+            printf 'Using saved file selection: %s\n' "$SELECTED_FILES"
+            ;;
+        *)
+            fatal "invalid saved download mode in: $MODE_FILE"
+            ;;
+    esac
+else
+    printf '\nChoose what to download:\n'
+    printf '  [f] Full torrent\n'
+    printf '  [p] Selected files\n'
+    read -r -p 'Your choice [f/p]: ' DOWNLOAD_MODE || fatal 'no download choice was entered.'
+    DOWNLOAD_MODE=$(printf '%s' "$DOWNLOAD_MODE" | tr '[:upper:]' '[:lower:]')
+
+    case "$DOWNLOAD_MODE" in
+        f|full)
+            DOWNLOAD_MODE=full
+            ;;
+        p|parts)
+            DOWNLOAD_MODE=parts
+            read -r -p 'Enter file numbers for --select-file (for example 1-4,8): ' SELECTED_FILES \
+                || fatal 'no file selection was entered.'
+            SELECTED_FILES="${SELECTED_FILES//[[:space:]]/}"
+            [[ -n "$SELECTED_FILES" ]] || fatal 'the file selection cannot be empty.'
+            printf '%s\n' "$SELECTED_FILES" > "$SELECTION_FILE"
+            SELECT_OPTIONS=("--select-file=${SELECTED_FILES}")
+            ;;
+        *)
+            fatal "unknown choice '$DOWNLOAD_MODE'; enter f or p."
+            ;;
+    esac
+
+    printf '%s\n' "$DOWNLOAD_MODE" > "$MODE_FILE"
+fi
+
+printf '\nStarting download in: %s\n' "$DOWNLOAD_DIR"
 aria2c \
-  --seed-time=0 \
-  --file-allocation=none \
-  --listen-port="$1" \
-  --dht-listen-port="$1" \
-  --enable-dht=true \
-  --enable-dht6=true \
-  --bt-enable-lpd=true \
-  --enable-peer-exchange=true \
-  --bt-max-peers=0 \
-  --max-overall-upload-limit=10M \
-  --bt-request-peer-speed-limit=100M \
-  --disk-cache=6000M \
-  --bt-tracker-timeout=5 \
-  --bt-tracker-connect-timeout=5 \
-  --bt-tracker-interval=5 \
-  --bt-tracker="udp://tracker.opentrackr.org:1337/announce,udp://open.stealth.si:80/announce,udp://tracker.torrent.eu.org:451/announce" \
-  "$2"
+    "${COMMON_OPTIONS[@]}" \
+    "--dir=${DOWNLOAD_DIR}" \
+    "${SELECT_OPTIONS[@]}" \
+    "$TORRENT_FILE"
